@@ -6,6 +6,17 @@ Designed to guarantee financial data integrity under high concurrency—preventi
 
 ---
 
+## Live Interactive Demo
+
+* **Swagger UI:** `https://multi-tenant-ledger-system.onrender.com/api/docs/` *(Hosted on Render's free tier—the first request after 15 minutes of inactivity may take ~45 seconds to wake up.)*
+* **OpenAPI Schema:** `https://multi-tenant-ledger-system.onrender.com/api/schema/`
+* **Demo `X-API-Key`:** `demo_live_key`
+* **Demo `SYSTEM_POOL` Wallet ID:** `<PASTE_YOUR_SEEDED_POOL_ID_HERE>`
+
+To test live in your browser: open the Swagger UI link above, click **Authorize**, enter `demo_live_key`, create a user wallet via `POST /api/wallets/`, and execute transfers from the `SYSTEM_POOL` wallet via `POST /api/transfers/`.
+
+---
+
 ## Core Architecture & Engineering Guarantees
 
 ### 1. Immutable Double-Entry Accounting Model
@@ -41,9 +52,9 @@ Built-in OpenAPI 3.0 documentation via `drf-spectacular` exposes interactive Swa
 ## Tech Stack
 
 * **Backend:** Python 3.12, Django, Django REST Framework (DRF), Gunicorn, WhiteNoise
-* **Database:** PostgreSQL 16
+* **Database:** PostgreSQL 16 (Local Docker & Neon Serverless Postgres in production)
 * **API Docs:** OpenAPI 3.0 (`drf-spectacular` / Swagger UI)
-* **Containerization:** Docker & Docker Compose
+* **Deployment & Containerization:** Render, Docker & Docker Compose
 
 ---
 
