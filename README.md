@@ -2,28 +2,29 @@
 
 A concurrent, ACID-compliant multi-tenant wallet and double-entry ledger backend built with **Python, Django, Django REST Framework, PostgreSQL, and Docker**.
 
-Designed to guarantee financial data integrity under high concurrency—preventing double-spending, database deadlocks, duplicate network retries, and cross-tenant data leaks.
+Designed to guarantee financial data integrity under high concurrency—preventing double-spending, database deadlocks, duplicate or conflicting network retries, ledger tampering, and cross-tenant data leaks.
 
 ---
 
 ## Core Architecture & Engineering Guarantees
 
-### 1. Double-Entry Accounting Model
+### 1. Immutable Double-Entry Accounting Model
 Every fund movement creates an atomic `Transfer` record alongside **two immutable `LedgerEntry` rows**:
 * **`DEBIT` entry** recorded against `from_wallet`
 * **`CREDIT` entry** recorded against `to_wallet`
 
-All monetary values use exact fixed-point decimal representation (`DecimalField(max_digits=15, decimal_places=2)` / PostgreSQL `NUMERIC(15, 2)`) to eliminate IEEE 754 binary floating-point rounding drift.
+Application-level immutability is enforced directly on `LedgerEntry` (`save()` and `delete()` overrides raise `ValueError` on any attempt to modify or delete existing rows), ensuring financial audit trails remain append-only. All monetary values use exact fixed-point decimal representation (`DecimalField(max_digits=15, decimal_places=2)` / PostgreSQL `NUMERIC(15, 2)`) to eliminate floating-point rounding drift.
 
 ### 2. Concurrency Control & Deadlock Prevention
 Concurrent transfer requests are serialized at the database row level inside an atomic transaction block (`with transaction.atomic():`):
 * **Pessimistic Row-Level Locking:** `Wallet.objects.select_for_update()` locks both participating wallet rows in PostgreSQL until the transaction commits, blocking simultaneous requests from reading stale balances and preventing race-condition double spends.
 * **Deterministic Lock Ordering:** Wallets are always locked in ascending primary-key order (`.order_by("id")`). If Wallet A transfers to Wallet B at the exact same millisecond Wallet B transfers to Wallet A, both transactions acquire locks in the identical UUID sequence—eliminating circular wait deadlocks.
 
-### 3. Idempotent Transfer Execution
-Every `POST /api/transfers/` request requires an `Idempotency-Key` header scoped to the authenticated `Tenant`:
-* **First Execution:** Processes the transfer, updates balances, writes double-entry records, and returns `201 Created`.
-* **Network Retries:** Detects existing `(tenant, idempotency_key)` records before executing wallet mutations (and handles concurrent race collisions via `IntegrityError` catch + `UniqueConstraint`), returning the original transfer receipt with `200 OK` without moving funds twice.
+### 3. Idempotent Transfer Execution & Payload Fingerprinting
+Every `POST /api/transfers/` request requires an `Idempotency-Key` header scoped to the authenticated `Tenant`, paired with a SHA-256 `request_hash` (`from_wallet_id:to_wallet_id:amount`):
+* **First Execution:** Processes the transfer, updates balances, writes double-entry records, stores the payload fingerprint, and returns `201 Created`.
+* **Identical Network Retries:** Detects existing `(tenant, idempotency_key)` records with a matching `request_hash` (including concurrent race collisions caught via `IntegrityError` + `UniqueConstraint`), returning the original transfer receipt with `200 OK` without moving funds twice.
+* **Conflicting Payload Reuse:** If a client reuses an `Idempotency-Key` with a different amount or wallet pair, the API rejects the request with `409 Conflict` to prevent silent financial mismatches.
 
 ### 4. Multi-Tenant Isolation & Database-Level Constraints
 * **API Key Authentication:** Custom `APIKeyAuthentication` resolves the `X-API-Key` header to a `Tenant` instance (`request.user`), scoping all wallet queries and transfers strictly to that tenant.
@@ -32,12 +33,16 @@ Every `POST /api/transfers/` request requires an `Idempotency-Key` header scoped
   * `UniqueConstraint(fields=("tenant", "idempotency_key"))` enforces idempotency at the storage engine level.
   * `CheckConstraint(Q(account_type="SYSTEM_POOL") | Q(balance__gte=0))` allows liquidity pool accounts (`SYSTEM_POOL`) to disburse funds while guaranteeing `USER` wallets can never drop below `0.00`.
 
+### 5. Interactive OpenAPI / Swagger Documentation
+Built-in OpenAPI 3.0 documentation via `drf-spectacular` exposes interactive Swagger UI at `/api/docs/` and the raw schema at `/api/schema/`, allowing direct testing of wallet creation, transfers, and `X-API-Key` authorization from the browser.
+
 ---
 
 ## Tech Stack
 
-* **Backend:** Python 3.12, Django, Django REST Framework (DRF)
+* **Backend:** Python 3.12, Django, Django REST Framework (DRF), Gunicorn, WhiteNoise
 * **Database:** PostgreSQL 16
+* **API Docs:** OpenAPI 3.0 (`drf-spectacular` / Swagger UI)
 * **Containerization:** Docker & Docker Compose
 
 ---
@@ -46,17 +51,18 @@ Every `POST /api/transfers/` request requires an `Idempotency-Key` header scoped
 
 ```text
 ├── config/
-│   ├── settings.py          # PostgreSQL, DRF, and app configuration
-│   └── urls.py              # Root URL routing (/api/)
+│   ├── settings.py          # PostgreSQL, DRF, Spectacular, WhiteNoise, and env config
+│   └── urls.py              # Root URL routing (/api/, /api/docs/, /api/schema/)
 ├── ledger/
 │   ├── authentication.py    # Custom X-API-Key tenant authentication
-│   ├── models.py            # Tenant, Wallet, Transfer, LedgerEntry + DB constraints
+│   ├── models.py            # Tenant, Wallet, Transfer, immutable LedgerEntry + DB constraints
 │   ├── serializers.py       # Input validation & nested double-entry serialization
 │   ├── urls.py              # Wallet and transfer endpoints
-│   ├── views.py             # Atomic transfer engine with select_for_update()
-│   └── tests.py             # Isolation, idempotency, and multi-threaded concurrency tests
-├── Dockerfile
+│   ├── views.py             # Atomic transfer engine with select_for_update() & payload hashing
+│   └── tests.py             # Isolation, immutability, idempotency, and concurrency tests
+├── Dockerfile               # Production Gunicorn + collectstatic container image
 ├── docker-compose.yml
+├── requirements.txt
 └── manage.py
 ```
 
@@ -82,7 +88,10 @@ print('Pool Wallet ID:', pool.id)
 "
 ```
 
-### 3. API Quickstart (cURL)
+### 3. Explore Interactive API Docs
+Open `http://localhost:8000/api/docs/` in your browser, click **Authorize**, enter your `X-API-Key` (`acme_test_key`), and execute requests directly against the API.
+
+### 4. API Quickstart (cURL)
 
 **Create a User Wallet (`POST /api/wallets/`)**
 ```bash
@@ -115,7 +124,7 @@ curl -X GET http://localhost:8000/api/wallets/<ALICE_WALLET_UUID>/ \
 
 ## Running Tests
 
-Execute the automated test suite—including multi-threaded concurrency race tests (`TransactionTestCase`):
+Execute the automated test suite—covering multi-tenant isolation, `LedgerEntry` immutability, `409 Conflict` idempotency payload checks, and multi-threaded concurrency race tests (`TransactionTestCase`):
 
 ```bash
 docker compose exec web python manage.py test
