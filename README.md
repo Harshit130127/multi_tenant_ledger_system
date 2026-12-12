@@ -11,7 +11,7 @@ Designed to guarantee financial data integrity under high concurrency—preventi
 * **Swagger UI:** `https://multi-tenant-ledger-system.onrender.com/api/docs/` *(Hosted on Render's free tier—the first request after 15 minutes of inactivity may take ~45 seconds to wake up.)*
 * **OpenAPI Schema:** `https://multi-tenant-ledger-system.onrender.com/api/schema/`
 * **Demo `X-API-Key`:** `demo_live_key`
-* **Demo `SYSTEM_POOL` Wallet ID:** `<PASTE_YOUR_SEEDED_POOL_ID_HERE>`
+* **Demo `SYSTEM_POOL` Wallet ID:** `f8b8cd4e-ec96-442f-aece-d505c432336a`
 
 To test live in your browser: open the Swagger UI link above, click **Authorize**, enter `demo_live_key`, create a user wallet via `POST /api/wallets/`, and execute transfers from the `SYSTEM_POOL` wallet via `POST /api/transfers/`.
 
