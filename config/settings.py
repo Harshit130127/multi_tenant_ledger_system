@@ -161,14 +161,14 @@ SPECTACULAR_SETTINGS = {
     "TITLE": "Multi-Tenant Double-Entry Ledger & Wallet API",
     "DESCRIPTION": (
         "ACID-compliant double-entry ledger engineered with PostgreSQL row-level locking "
-        "(select_for_update), deterministic lock ordering, and SHA-256 idempotency.\n\n"
-        "Quick 3-Step Live Test:\n"
-        "1. Authorize: Click the green Authorize button on the right and enter: demo_live_key\n"
-        "2. Create Recipient Wallet: Open POST /api/wallets/ -> Try it out -> execute with "
-        '{"owner_reference": "alice_01"}. Copy the "id" returned in the 201 Created response.\n'
-        "3. Execute Transfer: Open POST /api/transfers/ -> enter any Idempotency-Key (e.g. txn_01) -> "
-        "set from_wallet_id to <YOUR_POOL_UUID> and to_wallet_id to the new wallet id from Step 2. "
-        "Re-running with the same Idempotency-Key returns 200 OK without double-spending."
+        "(`select_for_update`), deterministic lock ordering, and SHA-256 idempotency.\n\n"
+        "### Quick 3-Step Live Test (No Setup Needed)\n"
+        "1. **Authorize:** Click the green **Authorize** button on the right and paste `demo_live_key`.\n"
+        "2. **Create a Wallet:** Open **`POST /api/wallets/`** → **Try it out** → execute with "
+        "`{\"owner_reference\": \"alice_01\"}` and copy the returned wallet `id`.\n"
+        "3. **Transfer Funds:** Open **`POST /api/transfers/`** → enter any `Idempotency-Key` (e.g. `test_01`) → "
+        "transfer from `SYSTEM_POOL` (` f8b8cd4e-ec96-442f-aece-d505c432336a `) to your new wallet `id`. "
+        "Re-running with the same key returns `200 OK` without double-spending."
     ),
     "VERSION": "1.0.0",
     "SERVE_INCLUDE_SCHEMA": False,
