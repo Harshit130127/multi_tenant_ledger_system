@@ -1,3 +1,187 @@
-from django.test import TestCase
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 
-# Create your tests here.
+from django.db import close_old_connections, connections
+from django.test import TransactionTestCase, skipUnlessDBFeature
+from rest_framework.test import APIClient, APITestCase
+
+from ledger.models import LedgerEntry, Tenant, Transfer, Wallet
+
+
+class TransferAPITests(APITestCase):
+    def setUp(self):
+        self.tenant_a = Tenant.objects.create(
+            name="Tenant A",
+            api_key="tenant-a-key",
+            webhook_url="https://tenant-a.example/webhook",
+            webhook_secret="tenant-a-secret",
+        )
+        self.tenant_b = Tenant.objects.create(
+            name="Tenant B",
+            api_key="tenant-b-key",
+            webhook_url="https://tenant-b.example/webhook",
+            webhook_secret="tenant-b-secret",
+        )
+        self.alice = Wallet.objects.create(
+            tenant=self.tenant_a,
+            owner_reference="alice",
+            balance="500.00",
+        )
+        self.bob = Wallet.objects.create(
+            tenant=self.tenant_a,
+            owner_reference="bob",
+            balance="0.00",
+        )
+        self.tenant_b_wallet = Wallet.objects.create(
+            tenant=self.tenant_b,
+            owner_reference="tenant-b-user",
+            balance="100.00",
+        )
+
+    def authenticate(self, tenant):
+        self.client.credentials(HTTP_X_API_KEY=tenant.api_key)
+
+    def transfer(self, source, destination, amount, key="test-transfer"):
+        return self.client.post(
+            "/api/transfers/",
+            {
+                "from_wallet_id": str(source.id),
+                "to_wallet_id": str(destination.id),
+                "amount": str(amount),
+            },
+            format="json",
+            HTTP_IDEMPOTENCY_KEY=key,
+        )
+
+    def test_tenant_cannot_read_or_transfer_from_another_tenants_wallets(self):
+        self.authenticate(self.tenant_b)
+
+        wallet_response = self.client.get(f"/api/wallets/{self.alice.id}/")
+        transfer_response = self.transfer(
+            self.alice,
+            self.bob,
+            "10.00",
+            key="cross-tenant-transfer",
+        )
+
+        self.assertEqual(wallet_response.status_code, 404)
+        self.assertEqual(transfer_response.status_code, 404)
+        self.assertFalse(Transfer.objects.exists())
+        self.alice.refresh_from_db()
+        self.bob.refresh_from_db()
+        self.assertEqual(self.alice.balance, 500)
+        self.assertEqual(self.bob.balance, 0)
+
+    def test_user_wallet_cannot_overdraw(self):
+        self.authenticate(self.tenant_a)
+
+        response = self.transfer(self.alice, self.bob, "500.01")
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.data["detail"], "Insufficient funds")
+        self.assertFalse(Transfer.objects.exists())
+        self.alice.refresh_from_db()
+        self.bob.refresh_from_db()
+        self.assertEqual(self.alice.balance, 500)
+        self.assertEqual(self.bob.balance, 0)
+
+    def test_system_pool_wallet_can_go_negative(self):
+        pool = Wallet.objects.create(
+            tenant=self.tenant_a,
+            owner_reference="system-pool",
+            account_type=Wallet.AccountType.SYSTEM_POOL,
+            balance="0.00",
+        )
+        self.authenticate(self.tenant_a)
+
+        response = self.transfer(pool, self.bob, "25.00", key="pool-transfer")
+
+        self.assertEqual(response.status_code, 201)
+        pool.refresh_from_db()
+        self.bob.refresh_from_db()
+        self.assertEqual(pool.balance, -25)
+        self.assertEqual(self.bob.balance, 25)
+
+    def test_idempotent_retry_moves_money_only_once(self):
+        self.authenticate(self.tenant_a)
+
+        first_response = self.transfer(
+            self.alice,
+            self.bob,
+            "125.00",
+            key="retryable-transfer",
+        )
+        retry_response = self.transfer(
+            self.alice,
+            self.bob,
+            "125.00",
+            key="retryable-transfer",
+        )
+
+        self.assertEqual(first_response.status_code, 201)
+        self.assertEqual(retry_response.status_code, 200)
+        self.assertEqual(first_response.data["id"], retry_response.data["id"])
+        self.assertEqual(Transfer.objects.count(), 1)
+        self.assertEqual(LedgerEntry.objects.count(), 2)
+        self.alice.refresh_from_db()
+        self.bob.refresh_from_db()
+        self.assertEqual(self.alice.balance, 375)
+        self.assertEqual(self.bob.balance, 125)
+
+
+@skipUnlessDBFeature("has_select_for_update")
+class TransferConcurrencyTests(TransactionTestCase):
+    reset_sequences = True
+
+    def setUp(self):
+        self.tenant = Tenant.objects.create(
+            name="Race Tenant",
+            api_key="race-tenant-key",
+            webhook_url="https://race.example/webhook",
+            webhook_secret="race-secret",
+        )
+        self.alice = Wallet.objects.create(
+            tenant=self.tenant,
+            owner_reference="alice",
+            balance="500.00",
+        )
+        self.bob = Wallet.objects.create(
+            tenant=self.tenant,
+            owner_reference="bob",
+            balance="0.00",
+        )
+
+    def test_only_one_concurrent_transfer_can_spend_the_balance(self):
+        start_barrier = Barrier(10, timeout=30)
+
+        def send_transfer(number):
+            close_old_connections()
+            try:
+                client = APIClient()
+                start_barrier.wait()
+                response = client.post(
+                    "/api/transfers/",
+                    {
+                        "from_wallet_id": str(self.alice.id),
+                        "to_wallet_id": str(self.bob.id),
+                        "amount": "500.00",
+                    },
+                    format="json",
+                    HTTP_X_API_KEY=self.tenant.api_key,
+                    HTTP_IDEMPOTENCY_KEY=f"concurrent-{number}",
+                )
+                return response.status_code
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=10) as executor:
+            statuses = list(executor.map(send_transfer, range(10)))
+
+        self.assertEqual(statuses.count(201), 1)
+        self.assertEqual(statuses.count(400), 9)
+        self.assertEqual(Transfer.objects.count(), 1)
+        self.assertEqual(LedgerEntry.objects.count(), 2)
+        self.alice.refresh_from_db()
+        self.bob.refresh_from_db()
+        self.assertEqual(self.alice.balance, 0)
+        self.assertEqual(self.bob.balance, 500)
