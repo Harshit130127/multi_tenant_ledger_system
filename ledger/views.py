@@ -1,10 +1,18 @@
+import hashlib
+
 from django.db import IntegrityError, transaction
 from django.shortcuts import get_object_or_404
 from rest_framework import status
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from drf_spectacular.utils import (
+    OpenApiParameter,
+    OpenApiResponse,
+    OpenApiTypes,
+    extend_schema,
+)
 
-from ledger.authentication import APIKeyAuthentication
+from ledger.authentication import APIKeyAuthentication, TenantAuthenticated
 from ledger.models import LedgerEntry, Transfer, Wallet
 from ledger.serializers import (
     TransferRequestSerializer,
@@ -15,7 +23,13 @@ from ledger.serializers import (
 
 class WalletListCreateView(APIView):
     authentication_classes = [APIKeyAuthentication]
+    permission_classes = [TenantAuthenticated]
 
+    @extend_schema(
+        request=WalletSerializer,
+        responses={201: WalletSerializer},
+        tags=["Wallets"],
+    )
     def post(self, request):
         serializer = WalletSerializer(
             data=request.data,
@@ -31,7 +45,15 @@ class WalletListCreateView(APIView):
 
 class WalletDetailView(APIView):
     authentication_classes = [APIKeyAuthentication]
+    permission_classes = [TenantAuthenticated]
 
+    @extend_schema(
+        responses={
+            200: WalletSerializer,
+            404: OpenApiResponse(description="Wallet not found."),
+        },
+        tags=["Wallets"],
+    )
     def get(self, request, id):
         wallet = get_object_or_404(
             Wallet,
@@ -57,7 +79,28 @@ It does five important things:
         """
 class TransferCreateView(APIView):
     authentication_classes = [APIKeyAuthentication]
+    permission_classes = [TenantAuthenticated]
 
+    @extend_schema(
+        parameters=[
+            OpenApiParameter(
+                name="Idempotency-Key",
+                type=OpenApiTypes.STR,
+                location=OpenApiParameter.HEADER,
+                required=True,
+                description="Unique key identifying this transfer request.",
+            )
+        ],
+        request=TransferRequestSerializer,
+        responses={
+            200: TransferSerializer,
+            201: TransferSerializer,
+            400: OpenApiResponse(description="Invalid request or insufficient funds."),
+            404: OpenApiResponse(description="Wallet not found."),
+            409: OpenApiResponse(description="Idempotency key payload conflict."),
+        },
+        tags=["Transfers"],
+    )
     def post(self, request):
         idempotency_key = request.headers.get("Idempotency-Key")
         if not idempotency_key:
@@ -77,6 +120,9 @@ class TransferCreateView(APIView):
         to_wallet_id = serializer.validated_data["to_wallet_id"]
         amount = serializer.validated_data["amount"]
         tenant = request.user
+        request_hash = hashlib.sha256(
+            f"{from_wallet_id}:{to_wallet_id}:{amount}".encode("utf-8")
+        ).hexdigest()
 
         try:
             with transaction.atomic():   # to ensure atomic feature of the transfer operation, so that either all operations succeed or none do
@@ -85,9 +131,9 @@ class TransferCreateView(APIView):
                     idempotency_key=idempotency_key,
                 ).first()
                 if existing_transfer is not None:
-                    return Response(
-                        TransferSerializer(existing_transfer).data,
-                        status=status.HTTP_200_OK,
+                    return self._existing_transfer_response(
+                        existing_transfer,
+                        request_hash,
                     )
 
                 wallets = list(
@@ -109,9 +155,9 @@ class TransferCreateView(APIView):
                     idempotency_key=idempotency_key,
                 ).first()
                 if existing_transfer is not None:
-                    return Response(
-                        TransferSerializer(existing_transfer).data,
-                        status=status.HTTP_200_OK,
+                    return self._existing_transfer_response(
+                        existing_transfer,
+                        request_hash,
                     )
 
                 wallets_by_id = {wallet.id: wallet for wallet in wallets}
@@ -135,6 +181,7 @@ class TransferCreateView(APIView):
                 transfer = Transfer.objects.create(
                     tenant=tenant,
                     idempotency_key=idempotency_key,
+                    request_hash=request_hash,
                     from_wallet=from_wallet,
                     to_wallet=to_wallet,
                     amount=amount,
@@ -163,7 +210,24 @@ class TransferCreateView(APIView):
             ).first()
             if existing_transfer is None:
                 raise
-            return Response(
-                TransferSerializer(existing_transfer).data,
-                status=status.HTTP_200_OK,
+            return self._existing_transfer_response(
+                existing_transfer,
+                request_hash,
             )
+
+    @staticmethod
+    def _existing_transfer_response(existing_transfer, request_hash):
+        if existing_transfer.request_hash != request_hash:
+            return Response(
+                {
+                    "detail": (
+                        "Idempotency-Key cannot be reused with a different "
+                        "request payload."
+                    )
+                },
+                status=status.HTTP_409_CONFLICT,
+            )
+        return Response(
+            TransferSerializer(existing_transfer).data,
+            status=status.HTTP_200_OK,
+        )

@@ -1,3 +1,4 @@
+import json
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 
@@ -13,14 +14,10 @@ class TransferAPITests(APITestCase):
         self.tenant_a = Tenant.objects.create(
             name="Tenant A",
             api_key="tenant-a-key",
-            webhook_url="https://tenant-a.example/webhook",
-            webhook_secret="tenant-a-secret",
         )
         self.tenant_b = Tenant.objects.create(
             name="Tenant B",
             api_key="tenant-b-key",
-            webhook_url="https://tenant-b.example/webhook",
-            webhook_secret="tenant-b-secret",
         )
         self.alice = Wallet.objects.create(
             tenant=self.tenant_a,
@@ -36,6 +33,11 @@ class TransferAPITests(APITestCase):
             tenant=self.tenant_b,
             owner_reference="tenant-b-user",
             balance="100.00",
+        )
+        self.charlie = Wallet.objects.create(
+            tenant=self.tenant_a,
+            owner_reference="charlie",
+            balance="0.00",
         )
 
     def authenticate(self, tenant):
@@ -59,7 +61,7 @@ class TransferAPITests(APITestCase):
         wallet_response = self.client.get(f"/api/wallets/{self.alice.id}/")
         transfer_response = self.transfer(
             self.alice,
-            self.bob,
+            self.tenant_b_wallet,
             "10.00",
             key="cross-tenant-transfer",
         )
@@ -68,9 +70,9 @@ class TransferAPITests(APITestCase):
         self.assertEqual(transfer_response.status_code, 404)
         self.assertFalse(Transfer.objects.exists())
         self.alice.refresh_from_db()
-        self.bob.refresh_from_db()
+        self.tenant_b_wallet.refresh_from_db()
         self.assertEqual(self.alice.balance, 500)
-        self.assertEqual(self.bob.balance, 0)
+        self.assertEqual(self.tenant_b_wallet.balance, 100)
 
     def test_user_wallet_cannot_overdraw(self):
         self.authenticate(self.tenant_a)
@@ -128,6 +130,126 @@ class TransferAPITests(APITestCase):
         self.assertEqual(self.alice.balance, 375)
         self.assertEqual(self.bob.balance, 125)
 
+    def test_idempotency_key_conflicts_when_amount_changes(self):
+        self.authenticate(self.tenant_a)
+        first_response = self.transfer(
+            self.alice,
+            self.bob,
+            "25.00",
+            key="amount-conflict",
+        )
+
+        conflict_response = self.transfer(
+            self.alice,
+            self.bob,
+            "30.00",
+            key="amount-conflict",
+        )
+
+        self.assertEqual(first_response.status_code, 201)
+        self.assertEqual(conflict_response.status_code, 409)
+        self.assertEqual(
+            conflict_response.data["detail"],
+            "Idempotency-Key cannot be reused with a different request payload.",
+        )
+        self.alice.refresh_from_db()
+        self.bob.refresh_from_db()
+        self.assertEqual(self.alice.balance, 475)
+        self.assertEqual(self.bob.balance, 25)
+        self.assertEqual(Transfer.objects.count(), 1)
+
+    def test_idempotency_key_conflicts_when_destination_changes(self):
+        self.authenticate(self.tenant_a)
+        first_response = self.transfer(
+            self.alice,
+            self.bob,
+            "25.00",
+            key="destination-conflict",
+        )
+
+        conflict_response = self.transfer(
+            self.alice,
+            self.charlie,
+            "25.00",
+            key="destination-conflict",
+        )
+
+        self.assertEqual(first_response.status_code, 201)
+        self.assertEqual(conflict_response.status_code, 409)
+        self.assertEqual(
+            conflict_response.data["detail"],
+            "Idempotency-Key cannot be reused with a different request payload.",
+        )
+        self.alice.refresh_from_db()
+        self.bob.refresh_from_db()
+        self.charlie.refresh_from_db()
+        self.assertEqual(self.alice.balance, 475)
+        self.assertEqual(self.bob.balance, 25)
+        self.assertEqual(self.charlie.balance, 0)
+        self.assertEqual(Transfer.objects.count(), 1)
+
+    def test_ledger_entry_cannot_be_updated_or_deleted(self):
+        self.authenticate(self.tenant_a)
+        response = self.transfer(
+            self.alice,
+            self.bob,
+            "10.00",
+            key="immutable-entry",
+        )
+        self.assertEqual(response.status_code, 201)
+
+        entry = LedgerEntry.objects.get(
+            transfer_id=response.data["id"],
+            entry_type=LedgerEntry.EntryType.DEBIT,
+        )
+        entry.amount = "20.00"
+        with self.assertRaisesRegex(
+            ValueError,
+            "LedgerEntry records are immutable and cannot be modified.",
+        ):
+            entry.save()
+
+        with self.assertRaisesRegex(
+            ValueError,
+            "LedgerEntry records are immutable and cannot be deleted.",
+        ):
+            entry.delete()
+        self.assertTrue(LedgerEntry.objects.filter(pk=entry.pk).exists())
+
+    def test_api_schema_documents_api_key_and_idempotency_header(self):
+        response = self.client.get(
+            "/api/schema/",
+            HTTP_ACCEPT="application/vnd.oai.openapi+json",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        schema = json.loads(response.content)
+        self.assertEqual(
+            schema["components"]["securitySchemes"]["ApiKeyAuth"],
+            {
+                "type": "apiKey",
+                "in": "header",
+                "name": "X-API-Key",
+            },
+        )
+        parameters = schema["paths"]["/api/transfers/"]["post"]["parameters"]
+        idempotency_parameter = next(
+            parameter
+            for parameter in parameters
+            if parameter["name"] == "Idempotency-Key"
+        )
+        self.assertTrue(idempotency_parameter["required"])
+        self.assertEqual(
+            schema["paths"]["/api/wallets/"]["post"]["security"],
+            [{"ApiKeyAuth": []}],
+        )
+
+    def test_docs_route_and_root_redirect(self):
+        self.assertEqual(self.client.get("/api/docs/").status_code, 200)
+        response = self.client.get("/")
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response["Location"], "/api/docs/")
+
 
 @skipUnlessDBFeature("has_select_for_update")
 class TransferConcurrencyTests(TransactionTestCase):
@@ -137,8 +259,6 @@ class TransferConcurrencyTests(TransactionTestCase):
         self.tenant = Tenant.objects.create(
             name="Race Tenant",
             api_key="race-tenant-key",
-            webhook_url="https://race.example/webhook",
-            webhook_secret="race-secret",
         )
         self.alice = Wallet.objects.create(
             tenant=self.tenant,

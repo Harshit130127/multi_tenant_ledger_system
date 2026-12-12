@@ -8,8 +8,6 @@ class Tenant(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     name = models.CharField(max_length=255)
     api_key = models.CharField(max_length=255, unique=True)
-    webhook_url = models.URLField()
-    webhook_secret = models.CharField(max_length=255)
     created_at = models.DateTimeField(auto_now_add=True)
 
 
@@ -60,6 +58,7 @@ class Transfer(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     tenant = models.ForeignKey(Tenant, on_delete=models.CASCADE)
     idempotency_key = models.CharField(max_length=255)  # a unique tag that ensures that the same transfer request is not processed multiple times
+    request_hash = models.CharField(max_length=64)
     from_wallet = models.ForeignKey(
         Wallet,
         on_delete=models.CASCADE,
@@ -102,3 +101,11 @@ class LedgerEntry(models.Model):
     entry_type = models.CharField(max_length=6, choices=EntryType.choices)
     amount = models.DecimalField(max_digits=15, decimal_places=2)
     created_at = models.DateTimeField(auto_now_add=True)
+
+    def save(self, *args, **kwargs):
+        if not self._state.adding:
+            raise ValueError("LedgerEntry records are immutable and cannot be modified.")
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ValueError("LedgerEntry records are immutable and cannot be deleted.")
