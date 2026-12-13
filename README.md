@@ -135,7 +135,7 @@ curl -X GET http://localhost:8000/api/wallets/<ALICE_WALLET_UUID>/ \
 
 ## Running Tests
 
-Execute the automated test suite—covering multi-tenant isolation, `LedgerEntry` immutability, `409 Conflict` idempotency payload checks, and multi-threaded concurrency race tests (`TransactionTestCase`):
+Execute the automated test suite-covering multi-tenant isolation, `LedgerEntry` immutability, `409 Conflict` idempotency payload checks, and multi-threaded concurrency race tests (`TransactionTestCase`):
 
 ```bash
 docker compose exec web python manage.py test
