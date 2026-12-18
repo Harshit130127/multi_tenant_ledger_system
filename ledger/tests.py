@@ -6,19 +6,31 @@ from django.db import close_old_connections, connections
 from django.test import TransactionTestCase, skipUnlessDBFeature
 from rest_framework.test import APIClient, APITestCase
 
+from ledger.authentication import hash_api_key
 from ledger.models import LedgerEntry, Tenant, Transfer, Wallet
 
 
 class TransferAPITests(APITestCase):
     def setUp(self):
+
+        self.tenant_a_raw_key = "tenant-a-key"
+        self.tenant_b_raw_key = "tenant-b-key"
+
         self.tenant_a = Tenant.objects.create(
             name="Tenant A",
-            api_key="tenant-a-key",
+            api_key=hash_api_key(self.tenant_a_raw_key),
         )
+
         self.tenant_b = Tenant.objects.create(
             name="Tenant B",
-            api_key="tenant-b-key",
+            api_key=hash_api_key(self.tenant_b_raw_key),
         )
+
+        self.tenant_raw_keys = {
+            self.tenant_a.id: self.tenant_a_raw_key,
+            self.tenant_b.id: self.tenant_b_raw_key,
+        }
+
         self.alice = Wallet.objects.create(
             tenant=self.tenant_a,
             owner_reference="alice",
@@ -41,7 +53,10 @@ class TransferAPITests(APITestCase):
         )
 
     def authenticate(self, tenant):
-        self.client.credentials(HTTP_X_API_KEY=tenant.api_key)
+        """Authenticate using the original API key, not the stored hash."""
+        self.client.credentials(
+            HTTP_X_API_KEY=self.tenant_raw_keys[tenant.id]
+        )
 
     def transfer(self, source, destination, amount, key="test-transfer"):
         return self.client.post(
@@ -250,15 +265,63 @@ class TransferAPITests(APITestCase):
         self.assertEqual(response.status_code, 302)
         self.assertEqual(response["Location"], "/api/docs/")
 
+    def test_tenant_can_create_user_wallet(self):
+        self.authenticate(self.tenant_a)
+
+        response = self.client.post(
+            "/api/wallets/",
+            {"owner_reference": "new-user-wallet"},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(
+            response.data["account_type"],
+            Wallet.AccountType.USER,
+        )
+
+        wallet = Wallet.objects.get(
+            id=response.data["id"],
+            tenant=self.tenant_a,
+        )
+
+        self.assertEqual(wallet.owner_reference, "new-user-wallet")
+        self.assertEqual(wallet.account_type, Wallet.AccountType.USER)
+
+    def test_tenant_cannot_create_system_pool_wallet(self):
+        self.authenticate(self.tenant_a)
+
+        response = self.client.post(
+            "/api/wallets/",
+            {
+                "owner_reference": "my-system-wallet",
+                "account_type": Wallet.AccountType.SYSTEM_POOL,
+            },
+            format="json",
+        )
+
+        # The serializer ignores the read-only account_type input and uses USER.
+        self.assertEqual(response.status_code, 201)
+
+        wallet = Wallet.objects.get(
+            id=response.data["id"],
+            tenant=self.tenant_a,
+        )
+
+        self.assertEqual(wallet.account_type, Wallet.AccountType.USER)
+
 
 @skipUnlessDBFeature("has_select_for_update")
 class TransferConcurrencyTests(TransactionTestCase):
     reset_sequences = True
 
     def setUp(self):
+        # Keep the raw key for the request; store only its hash in the database.
+        self.tenant_raw_key = "race-tenant-key"
+
         self.tenant = Tenant.objects.create(
             name="Race Tenant",
-            api_key="race-tenant-key",
+            api_key=hash_api_key(self.tenant_raw_key),
         )
         self.alice = Wallet.objects.create(
             tenant=self.tenant,
@@ -287,7 +350,7 @@ class TransferConcurrencyTests(TransactionTestCase):
                         "amount": "500.00",
                     },
                     format="json",
-                    HTTP_X_API_KEY=self.tenant.api_key,
+                    HTTP_X_API_KEY=self.tenant_raw_key,
                     HTTP_IDEMPOTENCY_KEY=f"concurrent-{number}",
                 )
                 return response.status_code

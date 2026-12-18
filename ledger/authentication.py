@@ -5,6 +5,13 @@ from rest_framework.permissions import BasePermission
 
 from ledger.models import Tenant
 
+import hashlib
+
+def hash_api_key(api_key):
+    return hashlib.sha256(
+        api_key.encode("utf-8")
+    ).hexdigest()
+
 
 class APIKeyAuthentication(BaseAuthentication):
     def authenticate(self, request):
@@ -13,7 +20,9 @@ class APIKeyAuthentication(BaseAuthentication):
             raise AuthenticationFailed("X-API-Key header is required.")
 
         try:
-            tenant = Tenant.objects.get(api_key=api_key)
+            tenant = Tenant.objects.get(
+                api_key=hash_api_key(api_key)
+            )
         except Tenant.DoesNotExist:
             raise AuthenticationFailed("Invalid API key.")
 

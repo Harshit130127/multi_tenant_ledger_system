@@ -1,60 +1,154 @@
 # Multi-Tenant Double-Entry Ledger & Wallet Engine
 
-A concurrent, ACID-compliant multi-tenant wallet and double-entry ledger backend built with **Python, Django, Django REST Framework, PostgreSQL, and Docker**.
+A wallet and money-transfer backend built using **Python, Django, Django REST Framework, PostgreSQL, and Docker**.
 
-Designed to guarantee financial data integrity under high concurrency—preventing double-spending, database deadlocks, duplicate or conflicting network retries, ledger tampering, and cross-tenant data leaks.
+This project allows multiple companies (tenants) to manage their wallets and transfer money securely.
 
----
-
-## Live Interactive Demo
-
-* **Swagger UI:** `https://multi-tenant-ledger-system.onrender.com/api/docs/` *(Hosted on Render's free tier, the first request after 15 minutes of inactivity may take ~45 seconds to wake up.)*
-* **OpenAPI Schema:** `https://multi-tenant-ledger-system.onrender.com/api/schema/`
-* **Demo `X-API-Key`:** `demo_live_key`
-* **Demo `SYSTEM_POOL` Wallet ID:** `f8b8cd4e-ec96-442f-aece-d505c432336a`
-
-To test live in your browser: open the Swagger UI link above, click **Authorize**, enter `demo_live_key`, create a user wallet via `POST /api/wallets/`, and execute transfers from the `SYSTEM_POOL` wallet via `POST /api/transfers/`.
+It focuses on:
+- Preventing users from spending the same money twice.
+- Handling multiple transfer requests at the same time.
+- Preventing duplicate transfers when requests are repeated.
+- Keeping each tenant's data separate.
+- Maintaining a record of every money transfer.
 
 ---
 
-## Core Architecture & Engineering Guarantees
+## Live Project Demo
 
-### 1. Immutable Double-Entry Accounting Model
-Every fund movement creates an atomic `Transfer` record alongside **two immutable `LedgerEntry` rows**:
-* **`DEBIT` entry** recorded against `from_wallet`
-* **`CREDIT` entry** recorded against `to_wallet`
+* **Swagger UI:** https://multi-tenant-ledger-system.onrender.com/api/docs/
+* **OpenAPI Schema:** https://multi-tenant-ledger-system.onrender.com/api/schema/
+* **Demo API Key:** `demo_live_key`
+* **Demo SYSTEM_POOL Wallet ID:** `f8b8cd4e-ec96-442f-aece-d505c432336a`
 
-Application-level immutability is enforced directly on `LedgerEntry` (`save()` and `delete()` overrides raise `ValueError` on any attempt to modify or delete existing rows), ensuring financial audit trails remain append-only. All monetary values use exact fixed-point decimal representation (`DecimalField(max_digits=15, decimal_places=2)` / PostgreSQL `NUMERIC(15, 2)`) to eliminate floating-point rounding drift.
+**How to try the project:**
 
-### 2. Concurrency Control & Deadlock Prevention
-Concurrent transfer requests are serialized at the database row level inside an atomic transaction block (`with transaction.atomic():`):
-* **Pessimistic Row-Level Locking:** `Wallet.objects.select_for_update()` locks both participating wallet rows in PostgreSQL until the transaction commits, blocking simultaneous requests from reading stale balances and preventing race-condition double spends.
-* **Deterministic Lock Ordering:** Wallets are always locked in ascending primary-key order (`.order_by("id")`). If Wallet A transfers to Wallet B at the exact same millisecond Wallet B transfers to Wallet A, both transactions acquire locks in the identical UUID sequence—eliminating circular wait deadlocks.
+1. Open the Swagger UI link.
+2. Click **Authorize**.
+3. Enter `demo_live_key`.
+4. Create a wallet using `POST /api/wallets/`.
+5. Transfer money from the demo SYSTEM_POOL wallet using `POST /api/transfers/`.
 
-### 3. Idempotent Transfer Execution & Payload Fingerprinting
-Every `POST /api/transfers/` request requires an `Idempotency-Key` header scoped to the authenticated `Tenant`, paired with a SHA-256 `request_hash` (`from_wallet_id:to_wallet_id:amount`):
-* **First Execution:** Processes the transfer, updates balances, writes double-entry records, stores the payload fingerprint, and returns `201 Created`.
-* **Identical Network Retries:** Detects existing `(tenant, idempotency_key)` records with a matching `request_hash` (including concurrent race collisions caught via `IntegrityError` + `UniqueConstraint`), returning the original transfer receipt with `200 OK` without moving funds twice.
-* **Conflicting Payload Reuse:** If a client reuses an `Idempotency-Key` with a different amount or wallet pair, the API rejects the request with `409 Conflict` to prevent silent financial mismatches.
+**Note:** The demo API key is public so recruiters can test the project. It is intended only for demo data, not real customer information or funds. The first request may take around 45 seconds because the application runs on Render's free tier.
 
-### 4. Multi-Tenant Isolation & Database-Level Constraints
-* **API Key Authentication:** Custom `APIKeyAuthentication` resolves the `X-API-Key` header to a `Tenant` instance (`request.user`), scoping all wallet queries and transfers strictly to that tenant.
-* **PostgreSQL Constraints (`Meta.constraints`):**
-  * `UniqueConstraint(fields=("tenant", "owner_reference"))` prevents duplicate wallets for the same external user within a tenant while allowing identical `owner_reference` IDs across different tenants.
-  * `UniqueConstraint(fields=("tenant", "idempotency_key"))` enforces idempotency at the storage engine level.
-  * `CheckConstraint(Q(account_type="SYSTEM_POOL") | Q(balance__gte=0))` allows liquidity pool accounts (`SYSTEM_POOL`) to disburse funds while guaranteeing `USER` wallets can never drop below `0.00`.
+---
 
-### 5. Interactive OpenAPI / Swagger Documentation
-Built-in OpenAPI 3.0 documentation via `drf-spectacular` exposes interactive Swagger UI at `/api/docs/` and the raw schema at `/api/schema/`, allowing direct testing of wallet creation, transfers, and `X-API-Key` authorization from the browser.
+## Main Features
+
+### 1. Double-Entry Accounting
+
+Whenever money is transferred, the system creates:
+
+- One `Transfer` record.
+- One `DEBIT` entry for the sender.
+- One `CREDIT` entry for the receiver.
+
+For example, when ₹500 is transferred from Wallet A to Wallet B:
+
+| Wallet | Entry | Amount |
+|---|---|---:|
+| Wallet A | DEBIT | ₹500 |
+| Wallet B | CREDIT | ₹500 |
+
+Both ledger entries are created within the same database transaction.
+
+The project also uses `DecimalField` and PostgreSQL `NUMERIC` to handle money without floating-point rounding errors.
+
+The `LedgerEntry` model has application-level protections against updating or deleting existing entries.
+
+### 2. Safe Transfers Under Concurrency
+
+Sometimes multiple requests try to transfer money from the same wallet at the same time.
+
+To handle this, the project uses:
+
+- `transaction.atomic()` to keep transfer operations together.
+- `select_for_update()` to lock wallet rows during a transfer.
+- `.order_by("id")` to lock wallets in a consistent order.
+
+This prevents two requests from spending the same available balance.
+
+Consistent lock ordering also helps prevent deadlocks.
+
+### 3. Idempotent Transfers
+
+Imagine a user transfers ₹100, but the internet connection fails before the response arrives.
+
+The user retries the same request.
+
+Without idempotency, the money might be transferred twice.
+
+This project uses an `Idempotency-Key` header to handle this situation.
+
+**How it works:**
+
+- First request: The transfer is processed and returns `201 Created`.
+- Same request with the same key: The existing result is returned with `200 OK`.
+- Same key with a different amount or wallet: The request is rejected with `409 Conflict`.
+
+The project also creates a SHA-256 request hash to check whether the repeated request has the same details.
+
+### 4. Multi-Tenant Data Isolation
+
+Multiple companies can use the same application, but each company can access only its own wallets and transfers.
+
+The project uses:
+
+- Custom API key authentication.
+- Tenant-based filtering in API views.
+- Database constraints to prevent duplicate wallet references within a tenant.
+- Unique idempotency keys for each tenant.
+
+Each request is authenticated using the `X-API-Key` header.
+
+### 5. API Key Hashing
+
+API keys are stored as SHA-256 hashes instead of plain text.
+
+When a tenant sends an API key:
+
+1. Django receives the original key.
+2. The application generates its SHA-256 hash.
+3. The hash is compared with the value stored in the database.
+4. If they match, the tenant is authenticated.
+
+A Django data migration converts existing API keys into hashes.
+
+Existing tenants can continue using their original API keys.
+
+### 6. Wallet Types
+
+The project supports two types of wallets:
+
+* **USER:** A normal wallet. Its balance cannot go below zero.
+* **SYSTEM_POOL:** A special funding wallet that can have a negative balance.
+
+Tenants can create normal USER wallets through the API. The `account_type` field is read-only, so tenants cannot create SYSTEM_POOL wallets through the public wallet creation endpoint.
+
+---
+
+## Database Constraints
+
+The project uses PostgreSQL constraints to protect important data.
+
+| Constraint | Purpose |
+|---|---|
+| Unique tenant and owner reference | Prevents duplicate wallet references within a tenant |
+| Unique tenant and idempotency key | Prevents duplicate transfer records for the same key |
+| Balance check constraint | Prevents USER wallet balances from going below zero |
 
 ---
 
 ## Tech Stack
 
-* **Backend:** Python 3.12, Django, Django REST Framework (DRF), Gunicorn, WhiteNoise
-* **Database:** PostgreSQL 16 (Local Docker & Neon Serverless Postgres in production)
-* **API Docs:** OpenAPI 3.0 (`drf-spectacular` / Swagger UI)
-* **Deployment & Containerization:** Render, Docker & Docker Compose
+* **Programming Language:** Python 3.12
+* **Backend:** Django, Django REST Framework
+* **Database:** PostgreSQL
+* **API Documentation:** OpenAPI 3.0, drf-spectacular, Swagger UI
+* **Containerization:** Docker, Docker Compose
+* **Deployment:** Render
+* **Production Database:** Neon PostgreSQL
+* **Server:** Gunicorn
+* **Static Files:** WhiteNoise
 
 ---
 
@@ -62,16 +156,21 @@ Built-in OpenAPI 3.0 documentation via `drf-spectacular` exposes interactive Swa
 
 ```text
 ├── config/
-│   ├── settings.py          # PostgreSQL, DRF, Spectacular, WhiteNoise, and env config
-│   └── urls.py              # Root URL routing (/api/, /api/docs/, /api/schema/)
+│   ├── settings.py          # Project settings and database configuration
+│   └── urls.py              # Main URL routing
+│
 ├── ledger/
-│   ├── authentication.py    # Custom X-API-Key tenant authentication
-│   ├── models.py            # Tenant, Wallet, Transfer, immutable LedgerEntry + DB constraints
-│   ├── serializers.py       # Input validation & nested double-entry serialization
-│   ├── urls.py              # Wallet and transfer endpoints
-│   ├── views.py             # Atomic transfer engine with select_for_update() & payload hashing
-│   └── tests.py             # Isolation, immutability, idempotency, and concurrency tests
-├── Dockerfile               # Production Gunicorn + collectstatic container image
+│   ├── migrations/
+│   │   └── 0004_hash_api_keys.py  # Converts existing API keys into hashes
+│   │
+│   ├── authentication.py    # API key hashing and tenant authentication
+│   ├── models.py            # Tenant, Wallet, Transfer and LedgerEntry models
+│   ├── serializers.py       # API input validation and response formatting
+│   ├── urls.py              # Wallet and transfer URLs
+│   ├── views.py             # Wallet and transfer business logic
+│   └── tests.py             # Automated tests
+│
+├── Dockerfile
 ├── docker-compose.yml
 ├── requirements.txt
 └── manage.py
@@ -81,30 +180,80 @@ Built-in OpenAPI 3.0 documentation via `drf-spectacular` exposes interactive Swa
 
 ## Local Setup & Quickstart
 
-### 1. Start Services with Docker Compose
+### 1. Start the Project
+
+Make sure Docker Desktop is running.
+
+Start the containers:
+
 ```bash
 docker compose up --build -d
+```
+
+Run database migrations:
+
+```bash
 docker compose exec web python manage.py migrate
 ```
 
 ### 2. Create a Tenant & System Pool Wallet
-Open the Django shell to provision an API tenant and its funding pool:
+
+Open the Django shell to create a tenant and its funding wallet.
+
 ```bash
 docker compose exec web python manage.py shell -c "
 from ledger.models import Tenant, Wallet
-tenant = Tenant.objects.create(name='Acme Corp', api_key='acme_test_key')
-pool = Wallet.objects.create(tenant=tenant, owner_reference='pool_main', account_type=Wallet.AccountType.SYSTEM_POOL)
-print('API Key:', tenant.api_key)
+from ledger.authentication import hash_api_key
+
+# API key for local development
+raw_api_key = 'acme_test_key'
+
+# Create tenant with a hashed API key
+tenant = Tenant.objects.create(
+    name='Acme Corp',
+    api_key=hash_api_key(raw_api_key)
+)
+
+# Create the tenant's SYSTEM_POOL wallet
+pool = Wallet.objects.create(
+    tenant=tenant,
+    owner_reference='pool_main',
+    account_type=Wallet.AccountType.SYSTEM_POOL
+)
+
+print('API Key:', raw_api_key)
 print('Pool Wallet ID:', pool.id)
 "
 ```
 
-### 3. Explore Interactive API Docs
-Open `http://localhost:8000/api/docs/` in your browser, click **Authorize**, enter your `X-API-Key` (`acme_test_key`), and execute requests directly against the API.
+**Note:**
+- The original API key is given to the tenant.
+- Only its hash is stored in the database.
+- `acme_test_key` is an example for local development.
+- For real tenants, use a long, randomly generated API key and save it securely.
+
+### 3. Open Swagger Documentation
+
+Open this URL in your browser:
+
+```text
+http://localhost:8000/api/docs/
+```
+
+Click **Authorize** and enter:
+
+```text
+acme_test_key
+```
+
+You can now test the API directly from Swagger.
 
 ### 4. API Quickstart (cURL)
 
-**Create a User Wallet (`POST /api/wallets/`)**
+#### Create a User Wallet
+
+**Endpoint:** `POST /api/wallets/`
+
 ```bash
 curl -X POST http://localhost:8000/api/wallets/ \
   -H "X-API-Key: acme_test_key" \
@@ -112,7 +261,12 @@ curl -X POST http://localhost:8000/api/wallets/ \
   -d '{"owner_reference": "user_alice"}'
 ```
 
-**Execute an Idempotent Transfer (`POST /api/transfers/`)**
+The API creates a normal USER wallet for the authenticated tenant.
+
+#### Transfer Money
+
+**Endpoint:** `POST /api/transfers/`
+
 ```bash
 curl -X POST http://localhost:8000/api/transfers/ \
   -H "X-API-Key: acme_test_key" \
@@ -125,7 +279,12 @@ curl -X POST http://localhost:8000/api/transfers/ \
   }'
 ```
 
-**Check Wallet Balance (`GET /api/wallets/<wallet_id>/`)**
+Replace the wallet IDs with the actual IDs returned by your API.
+
+#### Check Wallet Balance
+
+**Endpoint:** `GET /api/wallets/<wallet_id>/`
+
 ```bash
 curl -X GET http://localhost:8000/api/wallets/<ALICE_WALLET_UUID>/ \
   -H "X-API-Key: acme_test_key"
@@ -135,8 +294,65 @@ curl -X GET http://localhost:8000/api/wallets/<ALICE_WALLET_UUID>/ \
 
 ## Running Tests
 
-Execute the automated test suite-covering multi-tenant isolation, `LedgerEntry` immutability, `409 Conflict` idempotency payload checks, and multi-threaded concurrency race tests (`TransactionTestCase`):
+The project includes automated tests for:
+
+- Tenant data isolation.
+- Wallet creation permissions.
+- Insufficient balance handling.
+- SYSTEM_POOL transfers.
+- Duplicate transfer prevention.
+- Idempotency key conflicts (`409 Conflict`).
+- LedgerEntry update and delete protections.
+- API documentation.
+- Concurrent transfers and double-spending prevention.
+
+Run the complete test suite:
 
 ```bash
 docker compose exec web python manage.py test
 ```
+
+For more detailed output:
+
+```bash
+docker compose exec web python manage.py test ledger.tests --verbosity 2
+```
+
+---
+
+## Deployment
+
+The application is deployed using Render and Neon PostgreSQL.
+
+The deployment setup includes:
+
+- **GitHub:** Stores the project source code.
+- **Render:** Runs the Django application.
+- **Neon:** Provides the production PostgreSQL database.
+- **Gunicorn:** Runs the Django application in production.
+
+Environment variables are used to configure the production database, Django secret key and other settings.
+
+The `0004_hash_api_keys` migration converts existing tenant API keys into hashes in the database.
+
+---
+
+## API Key Security
+
+The application does not store tenant API keys as plain text.
+
+Instead, it stores their SHA-256 hashes.
+
+The original API key is still used when sending requests through Swagger or cURL. Django hashes the incoming key before checking the database.
+
+This means a person who only gets a database copy cannot directly use the stored hash as the original API key.
+
+The public recruiter demo key remains available for testing:
+
+```text
+demo_live_key
+```
+
+Since this key is publicly shared, it should only be used with isolated demo data.
+
+---
