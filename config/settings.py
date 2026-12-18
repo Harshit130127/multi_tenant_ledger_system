@@ -169,9 +169,9 @@ SPECTACULAR_SETTINGS = {
         "3. **Transfer Funds:** Open **`POST /api/transfers/`** → enter any `Idempotency-Key` (e.g. `test_01`) → "
         "transfer from `SYSTEM_POOL` (` f8b8cd4e-ec96-442f-aece-d505c432336a `) to your new wallet `id`. "
         "Re-running with the same key returns `200 OK` without double-spending."
-    ),
+        "Source Code: [GitHub Repository](https://github.com/Harshit130127/multi_tenant_ledger_system)"),
 
-    "Source Code": "[GitHub Repository](https://github.com/Harshit130127/multi_tenant_ledger_system)",
+
     "VERSION": "1.0.0",
     "SERVE_INCLUDE_SCHEMA": False,
     "SWAGGER_UI_SETTINGS": {
