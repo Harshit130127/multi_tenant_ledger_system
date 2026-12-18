@@ -35,7 +35,7 @@ class WalletSerializer(serializers.ModelSerializer):
             "balance",
             "created_at",
         )
-        read_only_fields = ("id", "balance", "created_at")
+        read_only_fields = ("id", "balance", "created_at","account_type")
         validators = [
             UniqueTogetherValidator(
                 queryset=Wallet.objects.all(),
