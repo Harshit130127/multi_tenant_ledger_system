@@ -1,5 +1,6 @@
 import hashlib
 
+from rest_framework.pagination import LimitOffsetPagination
 from django.db import IntegrityError, transaction
 from django.shortcuts import get_object_or_404
 from rest_framework import status
@@ -18,6 +19,9 @@ from ledger.serializers import (
     TransferRequestSerializer,
     TransferSerializer,
     WalletSerializer,
+    LedgerEntryHistorySerializer,
+    LedgerEntryQuerySerializer,
+    LedgerEntryPageSerializer,
 )
 
 
@@ -64,6 +68,81 @@ class WalletDetailView(APIView):
 
 
 
+
+class LedgerEntryPagination(LimitOffsetPagination):
+    default_limit = 20
+    max_limit = 100
+
+
+class LedgerEntryListView(APIView):
+    authentication_classes = [APIKeyAuthentication]
+    permission_classes = [TenantAuthenticated]
+
+    @extend_schema(
+        parameters=[
+            OpenApiParameter(
+                name="wallet_id",
+                type=OpenApiTypes.UUID,
+                location=OpenApiParameter.QUERY,
+                required=False,
+                description="Filter ledger entries by wallet UUID.",
+            ),
+            OpenApiParameter(
+                name="limit",
+                type=OpenApiTypes.INT,
+                location=OpenApiParameter.QUERY,
+                required=False,
+                description="Number of entries to return (maximum 100).",
+            ),
+            OpenApiParameter(
+                name="offset",
+                type=OpenApiTypes.INT,
+                location=OpenApiParameter.QUERY,
+                required=False,
+                description="Number of entries to skip.",
+            ),
+        ],
+        responses={200: LedgerEntryPageSerializer},
+        tags=["Ledger"],
+    )
+    def get(self, request):
+        # Validate query parameters.
+        query_serializer = LedgerEntryQuerySerializer(
+            data=request.query_params
+        )
+        query_serializer.is_valid(raise_exception=True)
+
+        # Retrieve only this tenant's ledger entries.
+        entries = (
+            LedgerEntry.objects
+            .filter(
+                transfer__tenant=request.user,
+                wallet__tenant=request.user,
+            )
+            .select_related("transfer", "wallet")
+            .order_by("-created_at", "-id")
+        )
+
+        # Apply optional wallet filter.
+        wallet_id = query_serializer.validated_data.get("wallet_id")
+
+        if wallet_id:
+            entries = entries.filter(wallet_id=wallet_id)
+
+        # Apply pagination.
+        paginator = LedgerEntryPagination()
+        page = paginator.paginate_queryset(
+            entries,
+            request,
+            view=self,
+        )
+
+        serializer = LedgerEntryHistorySerializer(
+            page,
+            many=True,
+        )
+
+        return paginator.get_paginated_response(serializer.data)
 
 
 

@@ -50,6 +50,38 @@ class LedgerEntrySerializer(serializers.ModelSerializer):
         fields = ("id", "wallet", "entry_type", "amount", "created_at")
 
 
+class LedgerEntryHistorySerializer(serializers.ModelSerializer):
+    transfer_id = serializers.UUIDField(read_only=True)
+    wallet_id = serializers.UUIDField(read_only=True)
+    owner_reference = serializers.CharField(
+        source="wallet.owner_reference",
+        read_only=True,
+    )
+
+    class Meta:
+        model = LedgerEntry
+        fields = (
+            "id",
+            "transfer_id",
+            "wallet_id",
+            "owner_reference",
+            "entry_type",
+            "amount",
+            "created_at",
+        )
+
+
+class LedgerEntryQuerySerializer(serializers.Serializer):
+    wallet_id = serializers.UUIDField(required=False)
+
+
+class LedgerEntryPageSerializer(serializers.Serializer):
+    count = serializers.IntegerField()
+    next = serializers.URLField(allow_null=True)
+    previous = serializers.URLField(allow_null=True)
+    results = LedgerEntryHistorySerializer(many=True)
+
+
 class TransferSerializer(serializers.ModelSerializer):
     entries = LedgerEntrySerializer(many=True, read_only=True)
 
