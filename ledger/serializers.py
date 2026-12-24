@@ -4,6 +4,8 @@ from rest_framework.validators import UniqueTogetherValidator
 from ledger.models import LedgerEntry, Transfer, Wallet
 
 
+
+
 class TransferRequestSerializer(serializers.Serializer):
     from_wallet_id = serializers.UUIDField()
     to_wallet_id = serializers.UUIDField()
