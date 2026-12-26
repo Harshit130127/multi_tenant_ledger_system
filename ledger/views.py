@@ -1,7 +1,4 @@
-import hashlib
-
 from rest_framework.pagination import LimitOffsetPagination
-from django.db import IntegrityError, transaction
 from django.shortcuts import get_object_or_404
 from rest_framework import status
 from rest_framework.response import Response
@@ -13,8 +10,15 @@ from drf_spectacular.utils import (
     extend_schema,
 )
 
+from ledger.services import (
+    TransferService,
+    InsufficientFundsError,
+    WalletNotFoundError,
+    IdempotencyConflictError,
+)
+
 from ledger.authentication import APIKeyAuthentication, TenantAuthenticated
-from ledger.models import LedgerEntry, Transfer, Wallet
+from ledger.models import LedgerEntry, Wallet
 from ledger.serializers import (
     TransferRequestSerializer,
     TransferSerializer,
@@ -156,6 +160,7 @@ It does five important things:
 5. Creates corresponding debit and credit ledger entries.
 
         """
+
 class TransferCreateView(APIView):
     authentication_classes = [APIKeyAuthentication]
     permission_classes = [TenantAuthenticated]
@@ -174,139 +179,86 @@ class TransferCreateView(APIView):
         responses={
             200: TransferSerializer,
             201: TransferSerializer,
-            400: OpenApiResponse(description="Invalid request or insufficient funds."),
+            400: OpenApiResponse(
+                description="Invalid request or insufficient funds."
+            ),
             404: OpenApiResponse(description="Wallet not found."),
-            409: OpenApiResponse(description="Idempotency key payload conflict."),
+            409: OpenApiResponse(
+                description="Idempotency key payload conflict."
+            ),
         },
         tags=["Transfers"],
     )
     def post(self, request):
+
+        # Step 1: Read and validate the Idempotency-Key header.
         idempotency_key = request.headers.get("Idempotency-Key")
+
         if not idempotency_key:
             return Response(
                 {"detail": "Idempotency-Key header is required."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+
         if len(idempotency_key) > 255:
-            return Response(
-                {"detail": "Idempotency-Key must be 255 characters or fewer."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        serializer = TransferRequestSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        from_wallet_id = serializer.validated_data["from_wallet_id"]
-        to_wallet_id = serializer.validated_data["to_wallet_id"]
-        amount = serializer.validated_data["amount"]
-        tenant = request.user
-        request_hash = hashlib.sha256(
-            f"{from_wallet_id}:{to_wallet_id}:{amount}".encode("utf-8")
-        ).hexdigest()
-
-        try:
-            with transaction.atomic():   # to ensure atomic feature of the transfer operation, so that either all operations succeed or none do
-                existing_transfer = Transfer.objects.filter(
-                    tenant=tenant,
-                    idempotency_key=idempotency_key,
-                ).first()
-                if existing_transfer is not None:
-                    return self._existing_transfer_response(
-                        existing_transfer,
-                        request_hash,
-                    )
-
-                wallets = list(
-                    Wallet.objects.select_for_update()   # locks the selected rows until the end of the transaction, preventing other transactions from modifying them and ensure data consistency during transfer process
-                    .filter(
-                        tenant=tenant,
-                        id__in=[from_wallet_id, to_wallet_id],
-                    )
-                    .order_by("id")
-                )
-                if len(wallets) != 2:
-                    return Response(
-                        {"detail": "Wallet not found."},
-                        status=status.HTTP_404_NOT_FOUND,
-                    )
-
-                existing_transfer = Transfer.objects.filter(
-                    tenant=tenant,
-                    idempotency_key=idempotency_key,
-                ).first()
-                if existing_transfer is not None:
-                    return self._existing_transfer_response(
-                        existing_transfer,
-                        request_hash,
-                    )
-
-                wallets_by_id = {wallet.id: wallet for wallet in wallets}
-                from_wallet = wallets_by_id[from_wallet_id]
-                to_wallet = wallets_by_id[to_wallet_id]
-
-                if (
-                    from_wallet.account_type == Wallet.AccountType.USER
-                    and from_wallet.balance < amount
-                ):
-                    return Response(
-                        {"detail": "Insufficient funds"},
-                        status=status.HTTP_400_BAD_REQUEST,
-                    )
-
-                from_wallet.balance -= amount
-                to_wallet.balance += amount
-                from_wallet.save(update_fields=("balance",))
-                to_wallet.save(update_fields=("balance",))
-
-                transfer = Transfer.objects.create(
-                    tenant=tenant,
-                    idempotency_key=idempotency_key,
-                    request_hash=request_hash,
-                    from_wallet=from_wallet,
-                    to_wallet=to_wallet,
-                    amount=amount,
-                )
-                LedgerEntry.objects.create(
-                    transfer=transfer,
-                    wallet=from_wallet,
-                    entry_type=LedgerEntry.EntryType.DEBIT,
-                    amount=amount,
-                )
-                LedgerEntry.objects.create(
-                    transfer=transfer,
-                    wallet=to_wallet,
-                    entry_type=LedgerEntry.EntryType.CREDIT,
-                    amount=amount,
-                )
-
-                return Response(
-                    TransferSerializer(transfer).data,
-                    status=status.HTTP_201_CREATED,
-                )
-        except IntegrityError:  # to counter any database integrity issues that may arise during the transfer process, such as unique constraint violations or foreign key constraint violations
-            existing_transfer = Transfer.objects.filter(
-                tenant=tenant,
-                idempotency_key=idempotency_key,
-            ).first()
-            if existing_transfer is None:
-                raise
-            return self._existing_transfer_response(
-                existing_transfer,
-                request_hash,
-            )
-
-    @staticmethod
-    def _existing_transfer_response(existing_transfer, request_hash):
-        if existing_transfer.request_hash != request_hash:
             return Response(
                 {
                     "detail": (
-                        "Idempotency-Key cannot be reused with a different "
-                        "request payload."
+                        "Idempotency-Key must be 255 characters or fewer."
                     )
                 },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # Step 2: Validate the incoming request data.
+        serializer = TransferRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        # Step 3: Extract validated data.
+        from_wallet_id = serializer.validated_data["from_wallet_id"]
+        to_wallet_id = serializer.validated_data["to_wallet_id"]
+        amount = serializer.validated_data["amount"]
+
+        tenant = request.user
+
+        # Step 4: Delegate the transfer operation to the service layer.
+        try:
+            transfer, created = TransferService.create_transfer(
+                tenant=tenant,
+                from_wallet_id=from_wallet_id,
+                to_wallet_id=to_wallet_id,
+                amount=amount,
+                idempotency_key=idempotency_key,
+            )
+
+        # Step 5: Convert business exceptions into HTTP responses.
+
+        except InsufficientFundsError as exc:
+            return Response(
+                {"detail": str(exc)},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        except WalletNotFoundError as exc:
+            return Response(
+                {"detail": str(exc)},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        except IdempotencyConflictError as exc:
+            return Response(
+                {"detail": str(exc)},
                 status=status.HTTP_409_CONFLICT,
             )
+
+        # Step 6: Serialize the transfer and return the appropriate status.
+        response_status = (
+            status.HTTP_201_CREATED
+            if created
+            else status.HTTP_200_OK
+        )
+
         return Response(
-            TransferSerializer(existing_transfer).data,
-            status=status.HTTP_200_OK,
+            TransferSerializer(transfer).data,
+            status=response_status,
         )
